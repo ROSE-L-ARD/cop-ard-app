@@ -259,68 +259,8 @@ def single_cmlp(
     acquisition_ids = cstack_sel.acquisition_id.values
 
     # Handle inputs for resumption (apply same slicing to inputs)
-    last_reference = None
-    starting_date = None
-    current_reference_ids: list[str] = []
-    if last_reference_path.exists():
-        try:
-            ds = read(
-                last_reference_path.path,
-                as_type="xr.Dataset",
-                storage_options=last_reference_path.storage_options,
-            )
-            cstack_ref = ds["cstack"]
-            ref_history = cstack_ref.attrs.get("processing_history", {})
-            current_reference_ids = [str(x) for x in ref_history.get("current_reference", [])]
-
-            last_acq_id = ref_history.get("last_acquisition_id")
-            if last_acq_id is None:
-                # Fallback for legacy current_reference stores without last_acquisition_id
-                last_acq = cstack_ref.acquisition_date.values
-                last_acq_id = str(last_acq.item() if np.ndim(last_acq) == 0 else last_acq[0])
-            else:
-                last_acq_id = str(last_acq_id)
-
-            if last_acq_id not in current_reference_ids:
-                current_reference_ids.append(last_acq_id)
-
-            last_reference = slice_and_drop_coordinates(cstack_ref, dimension_coordinates_to_keep=DIMS)
-            starting_date = last_reference.attrs["starting_date"]
-        except Exception as e:
-            raise ValueError(f"Failed to load current reference at {last_reference_path.path}: {e}") from e
-    else:
-        logger.warning(f"Current reference not found at {last_reference_path.path}. Starting from scratch.")
-
-    stable_reference = None
-    past_reference_dates = None
-    stable_date_to_id: dict[str, str] = {}
-    if stable_reference_path.exists():
-        try:
-            datasets = [
-                read(f.path, as_type="xr.Dataset", storage_options=f.storage_options)["cstack"]
-                for f in stable_reference_path.glob("*")
-            ]
-
-            if datasets:
-                # Extract acquisition_id per stable reference before dropping non-DIMS coords
-                cleaned_datasets = []
-                for d_arr in datasets:
-                    d_date = str(np.asarray(d_arr.acquisition_date.values).flat[0])
-                    if "acquisition_id" in d_arr.coords:
-                        d_id = str(np.asarray(d_arr.acquisition_id.values).flat[0])
-                    else:
-                        d_id = str(d_arr.attrs.get("acquisition_id", d_date))
-                    stable_date_to_id[d_date] = d_id
-                    cleaned_datasets.append(slice_and_drop_coordinates(d_arr, dimension_coordinates_to_keep=DIMS))
-
-                stable_reference = xr.concat(cleaned_datasets, dim="acquisition_date")
-                past_reference_dates = stable_reference["acquisition_date"].values
-            else:
-                raise ValueError(f"No stable reference files found in {stable_reference_path.path}")
-        except Exception as e:
-            raise ValueError(f"Failed to load stable references from {stable_reference_path.path}: {e}") from e
-    else:
-        logger.warning(f"Stable reference not found at {stable_reference_path.path}. Starting from scratch.")
+    last_reference, starting_date, current_reference_ids = _load_current_reference(last_reference_path)
+    stable_reference, past_reference_dates, stable_date_to_id = _load_stable_references(stable_reference_path)
     # 3. Calculate Date Milestones
     stable_reference_dates = calculate_stable_dates(
         acquisition_dates,
@@ -447,6 +387,74 @@ def single_cmlp(
         current_reference,
         stable_reference,
     )
+
+
+def _load_current_reference(last_reference_path: Path) -> tuple[xr.DataArray | None, str | None, list[str]]:
+    """Load the persisted current reference and its acquisition history if present."""
+    if not last_reference_path.exists():
+        logger.warning(f"Current reference not found at {last_reference_path.path}. Starting from scratch.")
+        return None, None, []
+
+    try:
+        ds = read(
+            last_reference_path.path,
+            as_type="xr.Dataset",
+            storage_options=last_reference_path.storage_options,
+        )
+        cstack_ref = ds["cstack"]
+        ref_history = cstack_ref.attrs.get("processing_history", {})
+        current_reference_ids = [str(x) for x in ref_history.get("current_reference", [])]
+
+        last_acq_id = ref_history.get("last_acquisition_id")
+        if last_acq_id is None:
+            # Fallback for legacy current_reference stores without last_acquisition_id
+            last_acq = cstack_ref.acquisition_date.values
+            last_acq_id = str(last_acq.item() if np.ndim(last_acq) == 0 else last_acq[0])
+        else:
+            last_acq_id = str(last_acq_id)
+
+        if last_acq_id not in current_reference_ids:
+            current_reference_ids.append(last_acq_id)
+
+        last_reference = slice_and_drop_coordinates(cstack_ref, dimension_coordinates_to_keep=DIMS)
+        starting_date = last_reference.attrs["starting_date"]
+        return last_reference, starting_date, current_reference_ids
+    except Exception as e:
+        raise ValueError(f"Failed to load current reference at {last_reference_path.path}: {e}") from e
+
+
+def _load_stable_references(
+    stable_reference_path: Path,
+) -> tuple[xr.DataArray | None, np.ndarray | None, dict[str, str]]:
+    """Load all persisted stable references and map their dates to acquisition IDs."""
+    if not stable_reference_path.exists():
+        logger.warning(f"Stable reference not found at {stable_reference_path.path}. Starting from scratch.")
+        return None, None, {}
+
+    try:
+        datasets = [
+            read(f.path, as_type="xr.Dataset", storage_options=f.storage_options)["cstack"]
+            for f in stable_reference_path.glob("*")
+        ]
+        if not datasets:
+            raise ValueError(f"No stable reference files found in {stable_reference_path.path}")
+
+        stable_date_to_id: dict[str, str] = {}
+        cleaned_datasets = []
+        for d_arr in datasets:
+            d_date = str(np.asarray(d_arr.acquisition_date.values).flat[0])
+            if "acquisition_id" in d_arr.coords:
+                d_id = str(np.asarray(d_arr.acquisition_id.values).flat[0])
+            else:
+                d_id = str(d_arr.attrs.get("acquisition_id", d_date))
+            stable_date_to_id[d_date] = d_id
+            cleaned_datasets.append(slice_and_drop_coordinates(d_arr, dimension_coordinates_to_keep=DIMS))
+
+        stable_reference = xr.concat(cleaned_datasets, dim="acquisition_date")
+        past_reference_dates = stable_reference["acquisition_date"].values
+        return stable_reference, past_reference_dates, stable_date_to_id
+    except Exception as e:
+        raise ValueError(f"Failed to load stable references from {stable_reference_path.path}: {e}") from e
 
 
 def _prepare_cstack(cstack: xr.DataArray) -> tuple[xr.DataArray, dict]:
