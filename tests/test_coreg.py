@@ -857,9 +857,10 @@ class TestFinalizeCoreg:
     def test_disabled_options_leave_the_stack_untouched(self):
         slcs = _product_tree([BURST_ONE, BURST_TWO], [SECONDARY])
 
-        out = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID)
+        out, current_ref = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID)
 
         assert out is slcs
+        assert current_ref is None
         assert sorted(out.bursts.children) == ["b1", "b2"]
 
     @pytest.mark.unit
@@ -873,7 +874,9 @@ class TestFinalizeCoreg:
         self._io(monkeypatch, {path: _incoming_reference(REFERENCE_DATE, REFERENCE_VALUE)}, looked_up)
         slcs = _product_tree(nodes, [SECONDARY])
 
-        out = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID, do_esd=True, storage_options=STORAGE_OPTIONS)
+        out, current_ref = finalize_coreg(
+            slcs, WORKING_DIRECTORY, REFERENCE_ID, do_esd=True, storage_options=STORAGE_OPTIONS
+        )
 
         # a single datatake is looked up under `data/`, and the path is normalized
         assert looked_up == [(path, STORAGE_OPTIONS)]
@@ -890,6 +893,11 @@ class TestFinalizeCoreg:
         assert np.array_equal(incoming.azimuth_m.values, AZIMUTH_M)
         assert np.array_equal(incoming.slant_range_m.values, SLANT_RANGE_M)
 
+        ref_node = current_ref[nodes[0]] if nodes[0] else current_ref
+        assert np.array_equal(
+            ref_node.measurements.cstack.values, np.full((1, N_AZ, N_RG), REFERENCE_VALUE, dtype=np.complex64)
+        )
+
         assert [str(x) for x in node["coreg/measurements"].acquisition_id.values] == [SECONDARY]
 
     @pytest.mark.unit
@@ -898,7 +906,7 @@ class TestFinalizeCoreg:
         self._io(monkeypatch, {BURST_REFERENCE: _incoming_reference(REFERENCE_DATE, REFERENCE_VALUE)}, looked_up)
         slcs = _product_tree([BURST_ONE], [ACQ, REFERENCE_ID], [ACQ, COLLIDING_DATE])
 
-        out = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID, do_image_matching=True)
+        out, current_ref = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID, do_image_matching=True)
 
         assert looked_up == [(BURST_REFERENCE, None)]
         node = out[BURST_ONE]
@@ -908,6 +916,10 @@ class TestFinalizeCoreg:
         assert list(incoming.data_vars) == ["slc"]
         assert incoming.slc.dims == ("acquisition_id", "azimuth_time", "slant_range_time")
         assert np.array_equal(incoming.slc.values, np.full((1, N_AZ, N_RG), REFERENCE_VALUE, dtype=np.complex64))
+        assert np.array_equal(
+            current_ref[BURST_ONE].measurements.cstack.values,
+            np.full((1, N_AZ, N_RG), REFERENCE_VALUE, dtype=np.complex64),
+        )
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -935,8 +947,9 @@ class TestFinalizeCoreg:
         slcs = _product_tree(nodes, [SECONDARY])
 
         if error is None:
-            out = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID, do_split_spectrum=True)
+            out, current_ref = finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID, do_split_spectrum=True)
             assert sorted(out.bursts.children) == ["b1"]
+            assert sorted(current_ref.bursts.children) == ["b1"]
         else:
             with pytest.raises(ValueError, match=error):
                 finalize_coreg(slcs, WORKING_DIRECTORY, REFERENCE_ID, do_split_spectrum=True)

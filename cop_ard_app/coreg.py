@@ -387,8 +387,11 @@ def coreg_single_burst(
 
     # --- Calculate Grid Spacing and Margins ---
     annotation = measurements.cstack.attrs
-    single_pol_annotation = annotation[next(iter(annotation.keys()))]
+    best_pol = get_best_pol(measurements.polarization.values)
+    single_pol_annotation = annotation[best_pol]
     # Calculate azimuth and range sampling intervals.
+    print("_&" * 50)
+    print(single_pol_annotation)
     margin = get_margin(
         time_ca_polynomial_coefficients=single_pol_annotation["RMA"]["INCA"]["TimeCAPoly"]["Coefs"],
         azimuth_time_spacing=single_pol_annotation["Grid"]["Col"]["SS"],
@@ -699,7 +702,8 @@ def update_quality(slc: xr.DataTree, daz_drg: xr.Dataset, quality: xr.Dataset) -
     # --- Compute and Assign Quality Metrics ---
     # Compute the estimated coregistration accuracy.
     annot = slc.coreg.measurements.cstack.attrs
-    annot = annot[next(iter(annot.keys()))]
+    best_pol = get_best_pol(slc.coreg.measurements.cstack.polarization.values)
+    annot = annot[best_pol]
     scpcoa_incidence_angle = annot["SCPCOA"]["IncidenceAng"]
     coreg_arp_coeffs = {e: get_coefficients(f"Position.ARPPoly.{e}.Coefs", annot) for e in ["X", "Y", "Z"]}
     if any(coeff is None for coeff in coreg_arp_coeffs.values()):
@@ -1039,7 +1043,7 @@ def finalize_coreg(
     do_esd: bool = False,
     enable_dask: bool = True,
     **kwargs,
-) -> xr.DataTree:
+) -> tuple[xr.DataTree, xr.DataTree | None]:
     """
     Inject the stored current reference image into the coregistered stack.
 
@@ -1088,12 +1092,13 @@ def finalize_coreg(
     """
     if not (do_image_matching or do_split_spectrum or do_esd):
         logger.info("Image matching and split spectrum disabled. Skipping current_reference loading.")
-        return slcs
+        return slcs, None
 
     storage_options = get_storage_options(kwargs)
     multiburst = "bursts" in slcs
 
     bursts_to_remove = []
+    current_reference_tree = xr.DataTree()
     nodes = slcs.bursts if multiburst else {"data": slcs}
 
     for k, v in nodes.items():
@@ -1104,6 +1109,12 @@ def finalize_coreg(
             coreg_ds = v.coreg.measurements.to_dataset()
             cr_ds = read(current_reference_path, as_type="xr.Dataset", storage_options=storage_options)
             target_node = slcs[path] if multiburst else slcs
+
+            if multiburst:
+                current_reference_tree[f"bursts/{k}/measurements/cstack"] = cr_ds["cstack"]
+            else:
+                current_reference_tree["measurements/cstack"] = cr_ds["cstack"]
+
             # -------------------------------------------------------------
             # HANDLE COLLISION: Rename reference_id -> reference_id_sec + WARNING
             # -------------------------------------------------------------
@@ -1146,12 +1157,17 @@ def finalize_coreg(
             # Safely concatenate without coordinate duplicate issues
             new_coreg_ds = xr.concat([coreg_ds, cr_ds], dim="acquisition_id").sortby("acquisition_date")
 
+            orig_ref_ds = cr_ds.rename({"cstack": "slc"})
+            pols = [str(p) for p in coreg_ds.polarization.values]
+            sicd_attrs = {p: coreg_ds["cstack"].attrs[p] for p in pols if p in coreg_ds["cstack"].attrs}
+            if sicd_attrs:
+                orig_ref_ds["slc"].attrs = sicd_attrs
             if multiburst:
                 slcs[path].coreg.measurements = new_coreg_ds
-                slcs[f"{path}/orig/{reference_id}/measurements"] = cr_ds.rename({"cstack": "slc"})
+                slcs[f"{path}/orig/{reference_id}/measurements"] = orig_ref_ds
             else:
                 slcs.coreg.measurements = new_coreg_ds
-                slcs[f"orig/{reference_id}/measurements"] = cr_ds.rename({"cstack": "slc"})
+                slcs[f"orig/{reference_id}/measurements"] = orig_ref_ds
         else:
             bursts_to_remove.append(k)
 
@@ -1166,4 +1182,4 @@ def finalize_coreg(
         if bursts_to_remove:
             raise ValueError("Current reference missing for the datatake. DataTree might be empty.")
 
-    return slcs
+    return slcs, current_reference_tree

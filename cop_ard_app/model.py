@@ -590,6 +590,21 @@ def update_container(dt: xr.DataTree, dt_name, cslc_id):
     stac["id"] = id
     processing_history[f"COP ARD {dt_name} Product"][-1]["outputs"][0] = id
 
+    # Aggregate per-burst reference IDs across all child products for the container history
+    container_steps = processing_history.get(f"COP ARD {dt_name} Product", [])
+    for step_idx, step in enumerate(container_steps):
+        exec_params = step.get("execution_parameters", {})
+        for key in ("current_reference_ids", "stable_reference_ids"):
+            if key in exec_params:
+                merged: set[str] = set()
+                for child in dt.children.values():
+                    child_steps = child.attrs["processing_history"].get(f"COP ARD {dt_name} Product", [])
+                    if step_idx < len(child_steps):
+                        val = child_steps[step_idx].get("execution_parameters", {}).get(key, [])
+                        if isinstance(val, list):
+                            merged.update(val)
+                exec_params[key] = sorted(merged)
+
     return stac, processing_history
 
 
@@ -947,7 +962,15 @@ def get_stac_and_history_gslc(burst_id, gslc, slcs, processing_start_time, exter
     id = get_id_product(stac, burst_id=burst_id)
     stac["id"] = id
 
-    processing_history = {"COP ARD GMLP Product": external_metadata}
+    # Resolve per-burst reference IDs on a dedicated copy to avoid mutating shared metadata
+    burst_metadata = copy.deepcopy(external_metadata)
+    for step in burst_metadata:
+        exec_params = step.get("execution_parameters", {})
+        for key in ("current_reference_ids", "stable_reference_ids"):
+            if isinstance(exec_params.get(key), dict):
+                exec_params[key] = exec_params[key].get(burst_id, [])
+
+    processing_history = {"COP ARD GMLP Product": burst_metadata}
     processing_history["COP ARD GMLP Product"][-1]["outputs"][0] = id
 
     return stac, processing_history
@@ -1130,7 +1153,13 @@ def get_stac_cslc(slc: xr.DataTree, burst_id: str, external_metadata, processing
     return stac_discovery
 
 
-def get_processing_history_cslc(slc: xr.DataTree, stac_discovery, external_metadata, processing_start_time):
+def get_processing_history_cslc(
+    slc: xr.DataTree,
+    stac_discovery,
+    external_metadata,
+    processing_start_time,
+    burst_id: str | None = None,
+):
     """
     Build the processing history of a CSLC product.
 
@@ -1157,14 +1186,16 @@ def get_processing_history_cslc(slc: xr.DataTree, stac_discovery, external_metad
     reference_id = slc.coreg.measurements.attrs["coregistration_reference_id"]
     acquisition_ids = slc.coreg.measurements.cstack.acquisition_id.values
     date = acquisition_ids[0] if acquisition_ids.size == 1 else reference_id
-    processing_history = slc.orig[date].conditions.attrs.get("processing_history", {})
-    # stac = slc.orig[date].conditions.attrs.get("stac_discovery", {})
-    # inputs = stac["id"] if "id" in stac else "n/a"
-    # if "Level-1 Product" in processing_history:
-    #     if processing_history["Level-1 Product"][0]["outputs"]:
-    #         inputs = processing_history["Level-1 Product"][0]["outputs"]
+    processing_history = copy.deepcopy(slc.orig[date].conditions.attrs.get("processing_history", {}))
 
-    processing_history["COP ARD CSLC Product"] = external_metadata
+    burst_metadata = copy.deepcopy(external_metadata)
+    for step in burst_metadata:
+        exec_params = step.get("execution_parameters", {})
+        for key in ("current_reference_ids", "stable_reference_ids"):
+            if isinstance(exec_params.get(key), dict):
+                exec_params[key] = exec_params[key].get(burst_id, [])
+
+    processing_history["COP ARD CSLC Product"] = burst_metadata
     return processing_history
 
 
@@ -1260,6 +1291,7 @@ def update_coreg(
             stac_discovery,
             external_metadata=external_metadata,
             processing_start_time=processing_start_time,
+            burst_id=name,
         )
         other_metadata = get_other_metadata_cslc(slc, external_metadata)
 
@@ -1501,6 +1533,21 @@ def update_cslc_container(bursts: xr.DataTree):
     stac["id"] = id
     processing_history["COP ARD CSLC Product"][-1]["outputs"][0] = id
 
+    # Aggregate per-burst reference IDs across all child products for the container history
+    container_steps = processing_history.get("COP ARD CSLC Product", [])
+    for step_idx, step in enumerate(container_steps):
+        exec_params = step.get("execution_parameters", {})
+        for key in ("current_reference_ids", "stable_reference_ids"):
+            if key in exec_params:
+                merged: set[str] = set()
+                for child in bursts.children.values():
+                    child_steps = child.attrs["processing_history"].get("COP ARD CSLC Product", [])
+                    if step_idx < len(child_steps):
+                        val = child_steps[step_idx].get("execution_parameters", {}).get(key, [])
+                        if isinstance(val, list):
+                            merged.update(val)
+                exec_params[key] = sorted(merged)
+
     return stac, processing_history
 
 
@@ -1687,11 +1734,13 @@ def _normalize_input_slcs(cslcs: xr.DataTree) -> xr.DataTree:
     if "params" in cslcs.attrs:
         return cslcs
 
-    # Extract upstream pipeline execution parameters
+    # Extract upstream pipeline execution parameters (deepcopy to avoid mutating input cslcs)
     if "processing_history" in cslcs.attrs:
-        all_params = cslcs.attrs["processing_history"]["COP ARD CSLC Product"]
+        all_params = copy.deepcopy(cslcs.attrs["processing_history"]["COP ARD CSLC Product"])
     elif len(cslcs.children) > 0 and "processing_history" in next(iter(cslcs.children.values())).attrs:
-        all_params = next(iter(cslcs.children.values())).attrs["processing_history"]["COP ARD CSLC Product"]
+        all_params = copy.deepcopy(
+            next(iter(cslcs.children.values())).attrs["processing_history"]["COP ARD CSLC Product"]
+        )
     else:
         raise KeyError("Missing processing history in CSLC attributes.")
 
@@ -1726,6 +1775,7 @@ def _normalize_input_slcs(cslcs: xr.DataTree) -> xr.DataTree:
         return slcs
 
     # --- Case 2: Multi-burst (multiburst=True) ---
+    burst_histories: dict[str, list[dict]] = {}
     for k, burst in cslcs.children.items():
         # Parse subswath index and burst ID from product name (e.g., ..._DV_01_019156)
         parts = k.split("_")
@@ -1738,6 +1788,20 @@ def _normalize_input_slcs(cslcs: xr.DataTree) -> xr.DataTree:
         # Attach coregistered burst subtree under /bursts/{burst_name}/coreg
         slcs[f"bursts/{burst_name}/coreg"] = coreg
         slcs[f"bursts/{burst_name}"].attrs = dict(burst.attrs)
+
+        burst_histories[burst_name] = burst.attrs.get("processing_history", {}).get("COP ARD CSLC Product", [])
+
+    # Restore per-burst reference ID dicts from child histories (container stores merged lists)
+    for step_idx, step in enumerate(all_params):
+        exec_params = step.get("execution_parameters", {})
+        for key in ("current_reference_ids", "stable_reference_ids"):
+            if key in exec_params and not isinstance(exec_params[key], dict):
+                per_burst: dict[str, list[str]] = {}
+                for burst_name, b_steps in burst_histories.items():
+                    if step_idx < len(b_steps):
+                        b_val = b_steps[step_idx].get("execution_parameters", {}).get(key, [])
+                        per_burst[burst_name] = list(b_val) if isinstance(b_val, list) else b_val
+                exec_params[key] = per_burst
 
     # Propagate global metadata and attach internal pipeline parameters
     slcs.attrs = dict(cslcs.attrs)
